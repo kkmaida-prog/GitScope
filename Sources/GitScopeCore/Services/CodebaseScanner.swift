@@ -80,7 +80,7 @@ public struct CodebaseScanner: Sendable {
         if lines.last == "" { lines.removeLast() }
         let focus = min(max(1, line ?? 1), max(1, lines.count))
         let lower = line == nil ? 1 : max(1, focus - radius), upper = line == nil ? min(lines.count, 2 * radius + 1) : min(lines.count, focus + radius)
-        let window = lower <= upper ? (lower...upper).map { CodeLine(path: path, line: $0, text: String(lines[$0 - 1].prefix(Self.maximumStoredLineLength))) } : []
+        let window = lower <= upper ? (lower...upper).map { CodeLine(path: path, line: $0, text: lines[$0 - 1]) } : []
         var blame: BlameLine?
         if let line, line <= lines.count {
             let output = try runner.run(["blame", "--porcelain", "-L", "\(line),\(line)", head, "--", path], at: root)

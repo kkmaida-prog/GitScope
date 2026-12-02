@@ -13,6 +13,8 @@ struct RecentRepository: Identifiable, Codable {
     @Published var metrics: RepositoryMetrics?
     @Published var codeQuality: CodeQualityReport?
     @Published var codeQualityCacheStatus: CodeQualityCacheStatus?
+    @Published private(set) var qualityReviews: [FindingReviewKey: FindingReview] = [:]
+    @Published private(set) var reviewLoadError: String?
     @Published var options = AnalysisOptions()
     @Published var isLoading = false
     @Published var error: String?
@@ -80,7 +82,19 @@ struct RecentRepository: Identifiable, Codable {
                     CodeQualityCacheService(cacheURL: RepositoryCache.defaultURL)
                         .loadOrCompute(snapshot: result, metrics: computed, options: loadedOptions)
                 }.value
+                let reviews = await Task.detached(priority: .userInitiated) {
+                    Result { try RepositoryCache(url: RepositoryCache.defaultURL)
+                        .currentReviews(root: result.root, revision: result.head) }
+                }.value
                 try Task.checkCancellation()
+                switch reviews {
+                case .success(let decisions):
+                    qualityReviews = decisions
+                    reviewLoadError = nil
+                case .failure(let error):
+                    qualityReviews = [:]
+                    reviewLoadError = error.localizedDescription
+                }
                 if snapshot?.root != result.root { structureFolder = "" }
                 snapshot = result; metrics = computed; codeQuality = quality.report; codeQualityCacheStatus = quality.status; options = loadedOptions; accessURL = url
                 scan = scanned; ruleSettings = rules
@@ -148,6 +162,33 @@ struct RecentRepository: Identifiable, Codable {
         guard let metrics else { return }
         inspectedLocation = CodeLocation(path: path, line: line, metrics: metrics)
     }
+    func inspect(finding: SourceQualityFinding) {
+        inspectedLocation = CodeLocation(finding: finding)
+    }
+    func reviewKey(for finding: SourceQualityFinding) -> FindingReviewKey? {
+        guard let snapshot else { return nil }
+        return FindingReviewKey(root: snapshot.root, revision: snapshot.head, finding: finding)
+    }
+
+    func reviewStatus(for finding: SourceQualityFinding) -> FindingReviewStatus {
+        reviewKey(for: finding).flatMap { qualityReviews[$0]?.status } ?? .notReviewed
+    }
+
+    func saveReview(key: FindingReviewKey, finding: SourceQualityFinding,
+                    status: FindingReviewStatus, comment: String) async throws {
+        let review = FindingReview(key: key, finding: finding, status: status, comment: comment)
+        try await Task.detached(priority: .userInitiated) {
+            try RepositoryCache(url: RepositoryCache.defaultURL).saveReview(review)
+        }.value
+        if reviewKey(for: finding) == key { qualityReviews[key] = review }
+    }
+
+    func reviewHistory(root: URL) async throws -> [FindingReview] {
+        try await Task.detached(priority: .userInitiated) {
+            try RepositoryCache(url: RepositoryCache.defaultURL).reviewHistory(root: root)
+        }.value
+    }
+
     func showFolder(_ path: String) {
         structureFolder = path; selection = "Structure"
     }

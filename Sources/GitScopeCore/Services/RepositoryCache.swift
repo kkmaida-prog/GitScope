@@ -142,6 +142,96 @@ public struct RepositoryCache: Sendable {
         }
     }
 
+
+    // This additive migration is independent of cache payload versions and pruning.
+    private func prepareReviews(on database: OpaquePointer) throws {
+        try execute("""
+            CREATE TABLE IF NOT EXISTS finding_review_history (
+                id INTEGER PRIMARY KEY,
+                repository TEXT NOT NULL,
+                revision TEXT NOT NULL,
+                rule TEXT NOT NULL,
+                path TEXT NOT NULL,
+                element TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                payload BLOB NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS finding_review_current
+            ON finding_review_history(repository, revision, rule, path, element, fingerprint, id);
+            CREATE INDEX IF NOT EXISTS finding_review_repository
+            ON finding_review_history(repository, id);
+            """, on: database)
+    }
+
+    public func saveReview(_ review: FindingReview) throws {
+        let payload = try JSONEncoder().encode(review)
+        try connection { database in
+            try prepareReviews(on: database)
+            var statement: OpaquePointer?
+            let sql = """
+                INSERT INTO finding_review_history
+                (repository, revision, rule, path, element, fingerprint, payload)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """
+            guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+                throw GitError.failed("Cannot prepare review save.")
+            }
+            defer { sqlite3_finalize(statement) }
+            let key = review.key
+            for (index, value) in [key.repository, key.revision, key.rule.rawValue, key.path, key.element, key.fingerprint].enumerated() {
+                bind(value, to: Int32(index + 1), in: statement)
+            }
+            let bound = payload.withUnsafeBytes {
+                sqlite3_bind_blob64(statement, 7, $0.baseAddress, UInt64($0.count),
+                                    unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            }
+            guard bound == SQLITE_OK, sqlite3_step(statement) == SQLITE_DONE else {
+                throw GitError.failed("Cannot save review to SQLite.")
+            }
+        }
+    }
+
+    public func currentReviews(root: URL, revision: String) throws -> [FindingReviewKey: FindingReview] {
+        let rows = try readReviews(root: root, revision: revision)
+        return Dictionary(uniqueKeysWithValues: rows.map { ($0.key, $0) })
+    }
+
+    public func reviewHistory(root: URL) throws -> [FindingReview] {
+        try readReviews(root: root, revision: nil)
+    }
+
+    private func readReviews(root: URL, revision: String?) throws -> [FindingReview] {
+        try connection { database in
+            try prepareReviews(on: database)
+            var statement: OpaquePointer?
+            let sql = revision == nil
+                ? "SELECT payload FROM finding_review_history WHERE repository=? ORDER BY id DESC"
+                : """
+                  SELECT payload FROM finding_review_history WHERE id IN (
+                      SELECT MAX(id) FROM finding_review_history WHERE repository=? AND revision=?
+                      GROUP BY rule, path, element, fingerprint
+                  )
+                  """
+            guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+                throw GitError.failed("Cannot prepare review history query.")
+            }
+            defer { sqlite3_finalize(statement) }
+            bind(FindingReviewKey.repositoryPath(root), to: 1, in: statement)
+            if let revision { bind(revision, to: 2, in: statement) }
+            var reviews: [FindingReview] = []
+            let decoder = JSONDecoder()
+            while true {
+                let status = sqlite3_step(statement)
+                if status == SQLITE_DONE { return reviews }
+                guard status == SQLITE_ROW, let bytes = sqlite3_column_blob(statement, 0) else {
+                    throw GitError.failed("Cannot read review history from SQLite.")
+                }
+                let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0)))
+                reviews.append(try decoder.decode(FindingReview.self, from: data))
+            }
+        }
+    }
+
 }
 
 
@@ -161,14 +251,14 @@ public struct CodeQualityCachedResult: Sendable {
 public struct CodeQualityCacheService: Sendable {
     public let cache: RepositoryCache
     /// Bump after any change in scan algorithm or report interpretation.
-    public static let algorithmVersion = 7
+    public static let algorithmVersion = 11
 
     public init(cacheURL: URL) { self.cache = RepositoryCache(url: cacheURL) }
 
     private struct CacheConfiguration: Encodable {
         let options: AnalysisOptions
         let minimumLines: Int
-        let minimumFileCommits: Int
+        let rules: SwiftQualityRules
         let shallow: Bool
         let historyFingerprint: String
     }
@@ -188,9 +278,9 @@ public struct CodeQualityCacheService: Sendable {
 
     public func loadOrCompute(snapshot: RepositorySnapshot, metrics: RepositoryMetrics,
                               options: AnalysisOptions = AnalysisOptions(),
-                              minimumLines: Int = 10, minimumFileCommits: Int = 2) -> CodeQualityCachedResult {
+                              minimumLines: Int = 10, rules: SwiftQualityRules = SwiftQualityRules()) -> CodeQualityCachedResult {
         let configuration = CacheConfiguration(options: options, minimumLines: minimumLines,
-                                               minimumFileCommits: minimumFileCommits,
+                                               rules: rules,
                                                shallow: snapshot.shallow,
                                                historyFingerprint: fingerprint(snapshot.commits))
         let encoder = JSONEncoder()
@@ -198,7 +288,7 @@ public struct CodeQualityCacheService: Sendable {
         guard let encoded = try? encoder.encode(configuration) else {
             let report = CodeQualityAnalyzer().analyze(snapshot: snapshot, metrics: metrics,
                                                         options: options, minimumLines: minimumLines,
-                                                        minimumFileCommits: minimumFileCommits)
+                                                        rules: rules)
             return CodeQualityCachedResult(report: report, status: .unavailable)
         }
         let configKey = encoded.base64EncodedString()
@@ -210,8 +300,8 @@ public struct CodeQualityCacheService: Sendable {
         }
         let report = CodeQualityAnalyzer().analyze(snapshot: snapshot, metrics: metrics,
                                                     options: options, minimumLines: minimumLines,
-                                                    minimumFileCommits: minimumFileCommits)
-        // A cancellation/limit cannot publish a partial duplicate result as a complete cache hit.
+                                                    rules: rules)
+        // A cancellation/limit cannot publish a partial scan result as a complete cache hit.
         guard !Task.isCancelled, !report.truncated else {
             return CodeQualityCachedResult(report: report, status: .unavailable)
         }

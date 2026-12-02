@@ -107,18 +107,6 @@ public struct DuplicateMatch: Identifiable, Codable, Sendable {
     public let preview: String
 }
 
-public struct RefactoringCandidate: Identifiable, Codable, Sendable {
-    public var id: String { path }
-    public let path: String
-    public let kind: CodeQualityFileKind
-    public let score: Int
-    public let frequency: Int
-    public let churn: Int
-    public let duplicateOccurrences: Int
-    public let leadingAuthor: String?
-    public let leadingAuthorShare: Double
-}
-
 /// A source path from Git history that the read-only working-tree duplicate scan could not inspect.
 public enum DuplicateScanSkipReason: String, CaseIterable, Codable, Sendable {
     case missing = "Missing historical paths"
@@ -137,7 +125,8 @@ public struct DuplicateScanSkip: Identifiable, Codable, Sendable {
 }
 
 public struct CodeQualityReport: Codable, Sendable {
-    public let candidates: [RefactoringCandidate]
+    public let findings: [SourceQualityFinding]
+    public let inspectedSwiftFiles: Int
     public let duplicates: [DuplicateMatch]
     public let duplicateGroups: [DuplicateGroup]
     public let inspectedFiles: Int
@@ -160,16 +149,13 @@ public struct CodeQualityReport: Codable, Sendable {
     }
     public let truncated: Bool
     public let excludedNonCodeFiles: Int
-    public let insufficientHistoryFiles: Int
-    public let minimumFileCommits: Int
     /// Eligible code paths that occur in filtered Git history but no longer exist
     /// in the selected revision. These are intentionally not scan failures.
     public let historicalOnlyPaths: Int
     /// True if content was read from immutable blobs in the selected Git revision.
     public let revisionBasedScan: Bool
 
-    /// Refilter existing results without rereading source files. Frequency/churn maxima
-    /// and duplicate contribution are recalculated within the selected scope.
+    /// Refilter existing duplicate locations without rereading source files.
     public func scopedDuplicateGroups(_ scope: CodeQualityScope) -> [DuplicateGroup] {
         duplicateGroups.compactMap { group in
             let locations = group.locations.filter { scope.includes($0.kind) }
@@ -179,28 +165,16 @@ public struct CodeQualityReport: Codable, Sendable {
         }
     }
 
-    public func scopedCandidates(_ scope: CodeQualityScope) -> [RefactoringCandidate] {
-        let selected = candidates.filter { scope.includes($0.kind) }
-        let maxFrequency = max(1, selected.map(\.frequency).max() ?? 1)
-        let maxChurn = max(1, selected.map(\.churn).max() ?? 1)
-        var duplicateCounts: [String: Int] = [:]
-        for group in scopedDuplicateGroups(scope) {
-            for path in Set(group.locations.map(\.path)) {
-                duplicateCounts[path, default: 0] += 1
-            }
-        }
-        return selected.map { file in
-            let duplicates = duplicateCounts[file.path, default: 0]
-            let frequency = log1p(Double(file.frequency)) / log1p(Double(maxFrequency))
-            let churn = log1p(Double(file.churn)) / log1p(Double(maxChurn))
-            let duplication = min(1.0, Double(duplicates) / 3.0)
-            let score = min(100, Int((65 * frequency + 25 * churn + 10 * duplication).rounded()))
-            return RefactoringCandidate(path: file.path, kind: file.kind, score: score,
-                                        frequency: file.frequency, churn: file.churn,
-                                        duplicateOccurrences: duplicates,
-                                        leadingAuthor: file.leadingAuthor,
-                                        leadingAuthorShare: file.leadingAuthorShare)
-        }.sorted { $0.score == $1.score ? $0.path < $1.path : $0.score > $1.score }
+    public func scopedDesignFindings(_ scope: CodeQualityScope) -> [SourceQualityFinding] {
+        scopedFindings(scope).filter { $0.rule.designEvidence != nil }
+    }
+
+    public func scopedComplexityFindings(_ scope: CodeQualityScope) -> [SourceQualityFinding] {
+        scopedFindings(scope).filter { $0.rule.designEvidence == nil }
+    }
+
+    public func scopedFindings(_ scope: CodeQualityScope) -> [SourceQualityFinding] {
+        findings.filter { scope.includes($0.kind) }
     }
 }
 
@@ -256,8 +230,8 @@ public struct CodeQualityAnalyzer {
         return .production
     }
 
-    // Conservatively exclude docs, manifests, generated and vendored content from refactoring rankings.
-    private func isScorableSource(_ path: String) -> Bool {
+    // Conservatively exclude docs, manifests, generated and vendored content from source analysis.
+    private func isEligibleSource(_ path: String) -> Bool {
         let components = path.lowercased().split(separator: "/").map(String.init)
         guard let filename = components.last else { return false }
         let ignoredDirectories: Set<String> = ["docs", "documentation", "vendor", "node_modules", "pods", "build", ".build", ".build-verification", "dist", "generated", "third_party", "third-party", ".git", "deriveddata", "coverage"]
@@ -303,27 +277,27 @@ public struct CodeQualityAnalyzer {
     /// historical hotspot paths. Blob contents are read from Git objects by SHA:
     /// no checkout, branch switching, or working-tree writes are necessary.
     /// Path/extension exclusions apply to revision-file selection; date/author
-    /// filters continue to affect the history-based scoring metrics independently.
+    /// filters apply to historical context independently.
     public func analyze(snapshot: RepositorySnapshot, metrics: RepositoryMetrics,
                         options: AnalysisOptions = AnalysisOptions(),
-                        minimumLines: Int = 10, minimumFileCommits: Int = 2) -> CodeQualityReport {
+                        minimumLines: Int = 10, rules: SwiftQualityRules = SwiftQualityRules()) -> CodeQualityReport {
         let selectedFiles = snapshot.fileSizes.filter { options.includes(path: $0.key) }
         return analyzeImpl(root: snapshot.root, metrics: metrics,
                            revision: snapshot.head, revisionFiles: selectedFiles,
-                           minimumLines: minimumLines, minimumFileCommits: minimumFileCommits)
+                           minimumLines: minimumLines, rules: rules)
     }
 
     /// Kept for callers/tests that explicitly need the legacy working-tree scanner.
     /// The application uses analyze(snapshot:metrics:options:) instead.
     public func analyze(root: URL, metrics: RepositoryMetrics,
-                        minimumLines: Int = 10, minimumFileCommits: Int = 2) -> CodeQualityReport {
+                        minimumLines: Int = 10, rules: SwiftQualityRules = SwiftQualityRules()) -> CodeQualityReport {
         analyzeImpl(root: root, metrics: metrics, revision: nil, revisionFiles: nil,
-                    minimumLines: minimumLines, minimumFileCommits: minimumFileCommits)
+                    minimumLines: minimumLines, rules: rules)
     }
 
     private func analyzeImpl(root: URL, metrics: RepositoryMetrics,
                              revision: String?, revisionFiles: [String: Int]?,
-                             minimumLines: Int, minimumFileCommits: Int) -> CodeQualityReport {
+                             minimumLines: Int, rules: SwiftQualityRules) -> CodeQualityReport {
         let window = max(3, minimumLines)
         let maxBytes = 512_000
         let maxFiles = 2_000
@@ -331,6 +305,9 @@ public struct CodeQualityAnalyzer {
         let maxCandidateBlocks = 12_000
         let maxMatches = 400
         var inspected = 0
+        var inspectedSwift = 0
+        var design = SwiftDesignAnalysis()
+        var findings: [SourceQualityFinding] = []
         var skippedDetails: [DuplicateScanSkip] = []
         func skip(_ path: String, because reason: DuplicateScanSkipReason) {
             skippedDetails.append(DuplicateScanSkip(path: path, reason: reason))
@@ -347,11 +324,11 @@ public struct CodeQualityAnalyzer {
         // revision. The current tree comes from `git ls-tree` in RepositorySnapshot.
         let revisionPaths = revisionFiles.map { Set($0.keys) }
         let historicalOnlyPaths = revisionPaths.map { present in
-            metrics.hotspots.filter { isScorableSource($0.path) && !present.contains($0.path) }.count
+            metrics.hotspots.filter { isEligibleSource($0.path) && !present.contains($0.path) }.count
         } ?? 0
         let scanPaths: [String] = (revisionFiles.map { Array($0.keys) }
                                    ?? metrics.hotspots.map(\.path))
-            .filter { isScorableSource($0) }.sorted()
+            .filter { isEligibleSource($0) }.sorted()
         let runner = GitCommandRunner()
         for path in scanPaths {
             if Task.isCancelled { truncated = true; break }
@@ -423,6 +400,12 @@ public struct CodeQualityAnalyzer {
                 continue
             }
             inspected += 1
+            if path.lowercased().hasSuffix(".swift") {
+                inspectedSwift += 1
+                design.scan(source, path: path, kind: fileKind(path))
+                findings.append(contentsOf: SwiftQualityAnalyzer.analyze(source, path: path,
+                                                                         kind: fileKind(path), rules: rules))
+            }
             let lines = normalizedLines(source)
             guard lines.count >= window else { continue }
             let fileIndex = files.count
@@ -516,44 +499,22 @@ public struct CodeQualityAnalyzer {
             }, lineCount: builder.lineCount, preview: builder.preview)
         }
 
-        // Do not score files with a single historical observation: a large initial import
-        // should not automatically rank as a high-priority refactoring target.
-        let threshold = max(1, minimumFileCommits)
-        let sourceHotspots = metrics.hotspots.filter { hotspot in
-            isScorableSource(hotspot.path) && (revisionPaths?.contains(hotspot.path) ?? true)
+        if !Task.isCancelled { findings.append(contentsOf: design.findings(rules: rules)) }
+        let importanceOrder: [SourceQualityImportance: Int] = [.high: 0, .medium: 1, .advisory: 2]
+        findings.sort {
+            if $0.importance != $1.importance {
+                return importanceOrder[$0.importance, default: 0] < importanceOrder[$1.importance, default: 0]
+            }
+            if $0.path != $1.path { return $0.path < $1.path }
+            if $0.offset != $1.offset { return $0.offset < $1.offset }
+            return $0.rule.rawValue < $1.rule.rawValue
         }
-        let eligibleHotspots = sourceHotspots.filter { $0.frequency >= threshold }
-        let ownership = Dictionary(uniqueKeysWithValues: metrics.ownership.map { ($0.path, $0) })
-        let unrankedCandidates = eligibleHotspots.map { hotspot -> RefactoringCandidate in
-            let leader = ownership[hotspot.path]?.contributors.first
-            return RefactoringCandidate(path: hotspot.path, kind: fileKind(hotspot.path), score: 0,
-                                         frequency: hotspot.frequency, churn: hotspot.churn,
-                                         duplicateOccurrences: 0,
-                                         leadingAuthor: leader?.email, leadingAuthorShare: leader?.share ?? 0)
-        }
-        let report = CodeQualityReport(candidates: unrankedCandidates, duplicates: matches,
-                                       duplicateGroups: groups, inspectedFiles: inspected,
-                                       skippedFiles: skippedDetails.count,
-                                       skippedDetails: skippedDetails,
-                                       totalCandidateSourceFiles: scanPaths.count,
-                                       truncated: truncated,
-                                       excludedNonCodeFiles: (revisionFiles?.count ?? metrics.hotspots.count) -
-                                           (revisionFiles?.keys.filter { isScorableSource($0) }.count ?? sourceHotspots.count),
-                                       insufficientHistoryFiles: sourceHotspots.count - eligibleHotspots.count,
-                                       minimumFileCommits: threshold,
-                                       historicalOnlyPaths: historicalOnlyPaths,
-                                       revisionBasedScan: revision != nil)
-        // Keep the original report.candidates API meaningful for callers using all files.
-        return CodeQualityReport(candidates: report.scopedCandidates(.all), duplicates: matches,
-                                 duplicateGroups: groups, inspectedFiles: inspected,
-                                 skippedFiles: skippedDetails.count,
-                                 skippedDetails: skippedDetails,
-                                 totalCandidateSourceFiles: scanPaths.count,
-                                 truncated: truncated,
-                                 excludedNonCodeFiles: report.excludedNonCodeFiles,
-                                 insufficientHistoryFiles: report.insufficientHistoryFiles,
-                                 minimumFileCommits: threshold,
-                                 historicalOnlyPaths: historicalOnlyPaths,
-                                 revisionBasedScan: revision != nil)
+        let sourceCount = revisionFiles?.count ?? metrics.hotspots.count
+        return CodeQualityReport(findings: findings, inspectedSwiftFiles: inspectedSwift,
+                                 duplicates: matches, duplicateGroups: groups, inspectedFiles: inspected,
+                                 skippedFiles: skippedDetails.count, skippedDetails: skippedDetails,
+                                 totalCandidateSourceFiles: scanPaths.count, truncated: truncated,
+                                 excludedNonCodeFiles: sourceCount - scanPaths.count,
+                                 historicalOnlyPaths: historicalOnlyPaths, revisionBasedScan: revision != nil)
     }
 }

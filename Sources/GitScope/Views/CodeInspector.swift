@@ -2,8 +2,7 @@ import SwiftUI
 import GitScopeCore
 
 /// A file (optionally a line) to inspect, with the findings and eligible commits for that file.
-struct CodeLocation: Identifiable {
-    let id = UUID()
+struct LegacyCodeLocation {
     let path: String
     let line: Int?
     let module: String?
@@ -18,6 +17,43 @@ struct CodeLocation: Identifiable {
         commits = metrics.hotspots.first { $0.path == path }?.commits ?? findings.first?.commits ?? []
         module = findings.first?.module ?? metrics.structure.modules.filter { $0.root.isEmpty || path.hasPrefix($0.root + "/") }.max { $0.root.count < $1.root.count }?.name
         firstSeen = findings.first?.firstSeen; lastChanged = findings.first?.lastChanged
+    }
+}
+
+struct CodeLocation: Identifiable {
+    enum Evidence {
+        case legacy(LegacyCodeLocation)
+        case quality(SourceQualityFinding)
+    }
+
+    let id = UUID()
+    let evidence: Evidence
+
+    init(path: String, line: Int?, metrics: RepositoryMetrics) {
+        evidence = .legacy(LegacyCodeLocation(path: path, line: line, metrics: metrics))
+    }
+
+    init(finding: SourceQualityFinding) {
+        evidence = .quality(finding)
+    }
+
+    var path: String {
+        switch evidence {
+        case .legacy(let location): location.path
+        case .quality(let finding): finding.path
+        }
+    }
+
+    var line: Int? {
+        switch evidence {
+        case .legacy(let location): location.line
+        case .quality(let finding): finding.startLine
+        }
+    }
+
+    func highlights(line: Int) -> Bool {
+        if case .quality(let finding) = evidence { return finding.highlights(line: line) }
+        return false
     }
 }
 
@@ -85,8 +121,7 @@ struct CommitRow: View {
     }
 }
 
-/// Source lines at the pinned revision around a finding, the commit that last changed the line,
-/// the file's other findings and its eligible commits.
+/// Evidence and source context for the selected finding at the pinned revision.
 struct CodeInspector: View {
     let location: CodeLocation
     let model: RepositoryViewModel
@@ -95,6 +130,7 @@ struct CodeInspector: View {
     @State private var context: CodeContext?
     @State private var loadError: String?
     @State private var loading = false
+    @State private var wrapLines = true
 
     init(location: CodeLocation, model: RepositoryViewModel) {
         self.location = location; self.model = model
@@ -104,28 +140,45 @@ struct CodeInspector: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("Code evidence").font(.title2.bold())
+                switch location.evidence {
+                case .legacy: Text("Legacy Evidence").font(.title2.bold())
+                case .quality: Text("Code Quality Evidence").font(.title2.bold())
+                }
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             Text(location.path + (focus.map { ":\($0)" } ?? "")).font(.system(.body, design: .monospaced)).textSelection(.enabled)
-            Text(facts).font(.caption).foregroundStyle(.secondary)
             HStack(alignment: .top, spacing: 20) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
-                        findingsSection
-                        commitsSection
+                        switch location.evidence {
+                        case .legacy(let legacy):
+                            Text(facts(legacy)).font(.caption).foregroundStyle(.secondary)
+                            findingsSection(legacy)
+                            commitsSection(legacy)
+                        case .quality(let finding):
+                            qualitySection(finding)
+                            if let key = model.reviewKey(for: finding) {
+                                FindingReviewEditor(key: key, finding: finding, model: model)
+                            }
+                            if let commits = model.metrics?.hotspots.first(where: { $0.path == finding.path })?.commits {
+                                DisclosureGroup("Git History · \(commits.count) commits") {
+                                    ForEach(commits.prefix(100)) { CommitRow(commit: $0) }
+                                    if commits.count > 100 { Text("Showing the 100 most recent eligible commits.").font(.caption) }
+                                }
+                            }
+                        }
                     }.frame(maxWidth: .infinity, alignment: .leading)
-                }.frame(width: 400)
+                }.frame(width: 360)
                 Divider()
                 codeSection.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
         }
-        .padding(24).frame(minWidth: 1000, minHeight: 640)
+        .padding(24).frame(minWidth: 1080, minHeight: 640)
         .task(id: focus) { await load() }
     }
 
-    private var facts: String {
+    private func facts(_ location: LegacyCodeLocation) -> String {
         var parts: [String] = []
         if let module = location.module { parts.append("Module " + module) }
         if let first = location.firstSeen { parts.append("first recorded " + first.formatted(date: .abbreviated, time: .omitted)) }
@@ -134,8 +187,8 @@ struct CodeInspector: View {
         return parts.joined(separator: " · ")
     }
 
-    @ViewBuilder private var findingsSection: some View {
-        Text("Findings in this file").font(.headline)
+    @ViewBuilder private func findingsSection(_ location: LegacyCodeLocation) -> some View {
+        Text("Legacy findings in this file").font(.headline)
         if location.findings.isEmpty {
             Text("No legacy signals were found in this file with the current rules and filters.").font(.callout).foregroundStyle(.secondary)
         }
@@ -152,7 +205,7 @@ struct CodeInspector: View {
         }
     }
 
-    @ViewBuilder private var commitsSection: some View {
+    @ViewBuilder private func commitsSection(_ location: LegacyCodeLocation) -> some View {
         Text("Commits that changed this file").font(.headline)
         if location.commits.isEmpty { Text("No eligible commits under the current shared filters.").font(.callout).foregroundStyle(.secondary) }
         ForEach(location.commits.prefix(100)) { commit in
@@ -162,9 +215,54 @@ struct CodeInspector: View {
         if location.commits.count > 100 { Text("Showing the 100 most recent of \(location.commits.count).").font(.caption).foregroundStyle(.secondary) }
     }
 
+    @ViewBuilder private func qualitySection(_ finding: SourceQualityFinding) -> some View {
+        Text(finding.rule.rawValue).font(.headline)
+        VStack(alignment: .leading, spacing: 6) {
+            Text(finding.declarationName).font(.body.monospaced())
+            if let evidence = finding.rule.designEvidence {
+                Text(evidence.rawValue).font(.caption.weight(.semibold))
+            }
+            if finding.rule == .interfaceSegregation {
+                Text("Requirements used \(finding.measuredValue) of \(finding.threshold)")
+            } else {
+                Text("Measured \(finding.measuredValue) · Threshold \(finding.threshold) · \(finding.importance.rawValue)")
+            }
+            Button("Lines \(finding.startLine)–\(finding.endLine)") { focus = finding.startLine }
+                .buttonStyle(.link)
+            Text(finding.evidence)
+        }.textSelection(.enabled)
+        if finding.rule == .complexity {
+            Text("Counted decision points").font(.headline)
+            Text("Complexity starts at 1. Each listed point adds 1. Switch branches are counted at their case labels.")
+                .font(.caption).foregroundStyle(.secondary)
+        } else if !finding.points.isEmpty {
+            Text("Source evidence").font(.headline)
+        }
+        ForEach(finding.points) { point in
+            Button("Line \(point.line) · \(point.construct)") { focus = point.line }
+                .font(.callout.monospaced())
+                .buttonStyle(.link)
+        }
+        if let guidance = finding.rule.reviewGuidance {
+            Text("Why it matters").font(.headline)
+            Text(guidance.risk)
+            Text("When it may be acceptable").font(.headline)
+            Text(guidance.acceptableWhen)
+            Text("Confidence and limits").font(.headline)
+            Text(guidance.confidence).fontWeight(.medium)
+            Text(guidance.limitation)
+        }
+        Text("Refactoring recommendation").font(.headline)
+        Text(finding.recommendation).textSelection(.enabled)
+    }
+
     @ViewBuilder private var codeSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(focus == nil ? "Beginning of file at the selected revision" : "Lines around the finding at the selected revision").font(.headline)
+            HStack {
+                Text(focus == nil ? "Source at the selected revision" : "Source around the finding").font(.headline)
+                Spacer()
+                Toggle("Wrap lines", isOn: $wrapLines).toggleStyle(.checkbox)
+            }
             if loading && context == nil { ProgressView().controlSize(.small) }
             if let loadError {
                 Label("The file could not be read at this revision: \(loadError)", systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
@@ -180,16 +278,18 @@ struct CodeInspector: View {
                     .padding(10).frame(maxWidth: .infinity, alignment: .leading)
                     .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8)).textSelection(.enabled)
                 }
-                ScrollView([.vertical, .horizontal]) {
+                ScrollView(wrapLines ? .vertical : [.vertical, .horizontal]) {
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(context.lines, id: \.line) { line in
                             HStack(alignment: .top, spacing: 12) {
                                 Text("\(line.line)").monospacedDigit().foregroundStyle(.secondary).frame(width: 52, alignment: .trailing)
-                                Text(line.text.isEmpty ? " " : line.text).fixedSize(horizontal: true, vertical: false)
+                                Text(line.text.isEmpty ? " " : line.text)
+                                    .fixedSize(horizontal: !wrapLines, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                             }
                             .font(.system(.callout, design: .monospaced))
                             .padding(.vertical, 2).padding(.trailing, 12)
-                            .background(line.line == focus ? Color.orange.opacity(0.18) : Color.clear)
+                            .background(highlight(for: line.line))
                         }
                     }.textSelection(.enabled).padding(8)
                 }
@@ -199,11 +299,134 @@ struct CodeInspector: View {
         }
     }
 
+    private func highlight(for line: Int) -> Color {
+        if line == focus { return .orange.opacity(0.25) }
+        if location.highlights(line: line) { return .teal.opacity(0.17) }
+        return .clear
+    }
+
     private func load() async {
-        loading = true; loadError = nil
-        do { context = try await model.context(path: location.path, line: focus) }
-        catch is CancellationError { }
-        catch { loadError = error.localizedDescription; context = nil }
+        let requestedLine = focus
+        loading = true
+        loadError = nil
+        context = nil
+        do {
+            let result = try await model.context(path: location.path, line: requestedLine)
+            guard !Task.isCancelled, focus == requestedLine else { return }
+            context = result
+        } catch {
+            guard !Task.isCancelled, focus == requestedLine else { return }
+            loadError = error.localizedDescription
+        }
         loading = false
+    }
+}
+
+
+private struct FindingReviewEditor: View {
+    let key: FindingReviewKey
+    let finding: SourceQualityFinding
+    let model: RepositoryViewModel
+    @State private var status: FindingReviewStatus
+    @State private var comment: String
+    @State private var saving = false
+    @State private var feedback: String?
+    @State private var showHistory = false
+
+    init(key: FindingReviewKey, finding: SourceQualityFinding, model: RepositoryViewModel) {
+        self.key = key
+        self.finding = finding
+        self.model = model
+        _status = State(initialValue: model.qualityReviews[key]?.status ?? .notReviewed)
+        _comment = State(initialValue: model.qualityReviews[key]?.comment ?? "")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Review Decision").font(.headline)
+            Picker("Review Status", selection: $status) {
+                ForEach(FindingReviewStatus.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            Text("Review Comment (optional)").font(.caption)
+            TextEditor(text: $comment)
+                .font(.body)
+                .frame(minHeight: 70)
+                .accessibilityLabel("Review Comment")
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(.quaternary))
+            Button(saving ? "Saving…" : "Save Review") {
+                let newStatus = status
+                let newComment = comment
+                saving = true
+                feedback = nil
+                Task {
+                    defer { saving = false }
+                    do {
+                        try await model.saveReview(key: key, finding: finding, status: newStatus, comment: newComment)
+                        feedback = "Review saved."
+                    } catch {
+                        feedback = "Review could not be saved. \(error.localizedDescription)"
+                    }
+                }
+            }.buttonStyle(.borderedProminent)
+            Button("Decision History") { showHistory = true }.buttonStyle(.link)
+            if let feedback { Text(feedback).font(.caption) }
+        }
+        .disabled(saving)
+        .sheet(isPresented: $showHistory) {
+            FindingReviewHistoryView(root: URL(fileURLWithPath: key.repository, isDirectory: true),
+                                     model: model, matching: key)
+        }
+    }
+}
+
+struct FindingReviewHistoryView: View {
+    let root: URL
+    let model: RepositoryViewModel
+    var matching: FindingReviewKey? = nil
+    @Environment(\.dismiss) private var dismiss
+    @State private var reviews: [FindingReview] = []
+    @State private var loaded = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Review History").font(.title2.bold())
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            Text(root.lastPathComponent).foregroundStyle(.secondary)
+            if let errorMessage {
+                Label(errorMessage, systemImage: "exclamationmark.triangle")
+            } else if !loaded {
+                ProgressView()
+            } else if reviews.isEmpty {
+                Text(matching == nil ? "No review decisions have been saved for this repository."
+                     : "No review decisions have been saved for this finding.")
+            } else {
+                List(reviews.indices, id: \.self) { index in
+                    let entry = reviews[index]
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(entry.key.rule.rawValue + " · " + entry.status.title).font(.headline)
+                        Text("\(entry.key.path):\(entry.startLine) · \(entry.declaration)").font(.callout.monospaced())
+                        Text("\(entry.key.revision) · \(entry.date.formatted())")
+                            .font(.caption).foregroundStyle(.secondary)
+                        if let comment = entry.comment { Text(comment) }
+                    }.padding(.vertical, 4).textSelection(.enabled)
+                }
+            }
+        }
+        .padding(24).frame(minWidth: 760, minHeight: 440)
+        .task {
+            do {
+                let history = try await model.reviewHistory(root: root)
+                reviews = history.filter { entry in
+                    guard let matching else { return true }
+                    return entry.key.rule == matching.rule && entry.key.path == matching.path
+                        && entry.key.element == matching.element
+                }
+            } catch { errorMessage = error.localizedDescription }
+            loaded = true
+        }
     }
 }

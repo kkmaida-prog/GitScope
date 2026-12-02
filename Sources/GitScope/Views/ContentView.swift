@@ -6,6 +6,10 @@ struct ContentView: View {
     @StateObject private var model = RepositoryViewModel()
     @State private var showFilters = false
     @State private var qualityScope: CodeQualityScope = .production
+    @State private var reviewRule: SourceQualityRule?
+    @State private var reviewStatus: FindingReviewStatus?
+    @State private var reviewType: DesignEvidenceKind?
+    @State private var showReviewHistory = false
     @State private var selectedPair: CouplingPair?
     var body: some View {
         NavigationSplitView {
@@ -76,15 +80,28 @@ struct ContentView: View {
             .sheet(item: $model.selectedHotspot) { hotspot in FileInspector(hotspot: hotspot) }
             .sheet(isPresented: $showFilters) { if let snapshot = model.snapshot { FilterEditor(options: model.options, snapshot: snapshot, apply: model.apply) } }
             .sheet(item: $selectedPair) { pair in CouplingInspector(pair: pair) }
+            .sheet(isPresented: $showReviewHistory) {
+                if let snapshot = model.snapshot {
+                    FindingReviewHistoryView(root: snapshot.root, model: model)
+                }
+            }
             .sheet(item: $model.inspectedLocation) { location in CodeInspector(location: location, model: model) }
         }.tint(.teal)
     }
     private func codeQualityView(_ report: CodeQualityReport, metrics: RepositoryMetrics) -> some View {
-        let candidates = report.scopedCandidates(qualityScope)
+        let design = report.scopedDesignFindings(qualityScope)
+        let reviewed = design.filter { model.reviewStatus(for: $0) != .notReviewed }.count
+        let visible = design.filter {
+            (reviewRule == nil || $0.rule == reviewRule)
+                && (reviewType == nil || $0.rule.designEvidence == reviewType)
+                && (reviewStatus == nil || model.reviewStatus(for: $0) == reviewStatus)
+        }
+        let owners = Dictionary(uniqueKeysWithValues: metrics.ownership.map { ($0.path, $0) })
+        let history = Dictionary(uniqueKeysWithValues: metrics.hotspots.map { ($0.path, $0) })
         let groups = report.scopedDuplicateGroups(qualityScope)
         return VStack(alignment: .leading, spacing: 18) {
             HStack {
-                Text("Code Quality - refactoring candidates").font(.title2.bold())
+                Text("SOLID & OOP Design Review").font(.title2.bold())
                 Spacer()
                 if let status = model.codeQualityCacheStatus {
                     Label(status.rawValue, systemImage: status == .hit ? "externaldrive.fill.badge.checkmark" : "externaldrive")
@@ -96,51 +113,45 @@ struct ContentView: View {
                     Text(scope.rawValue).tag(scope)
                 }
             }.pickerStyle(.segmented).frame(maxWidth: 500)
-            Text("Scores are normalized within the selected scope. Switching scope also filters duplicate blocks; cross-scope matches are not counted in Production or Tests.")
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("\(design.count) findings · \(reviewed) reviewed · \(design.count - reviewed) pending")
+                        .font(.headline)
+                    Spacer()
+                    Button("Review History") { showReviewHistory = true }
+                        .disabled(model.snapshot == nil)
+                }
+                Text("\(report.inspectedSwiftFiles) Swift files analyzed at the selected revision. Heuristic findings flag design choices for review.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if let error = model.reviewLoadError {
+                    Label("Review decisions could not be loaded. \(error)", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                }
+                HStack {
+                    Picker("Principle", selection: $reviewRule) {
+                        Text("All principles").tag(nil as SourceQualityRule?)
+                        ForEach(SourceQualityRule.allCases.filter { $0.designEvidence != nil }, id: \.self) {
+                            Text($0.rawValue.components(separatedBy: " · ").first ?? $0.rawValue).tag(Optional($0))
+                        }
+                    }
+                    Picker("Status", selection: $reviewStatus) {
+                        Text("All statuses").tag(nil as FindingReviewStatus?)
+                        ForEach(FindingReviewStatus.allCases, id: \.self) { Text($0.title).tag(Optional($0)) }
+                    }
+                    Picker("Type", selection: $reviewType) {
+                        Text("All types").tag(nil as DesignEvidenceKind?)
+                        ForEach(DesignEvidenceKind.allCases, id: \.self) { Text($0.rawValue).tag(Optional($0)) }
+                    }
+                }
+                qualityFindingRows(visible, owners: owners, history: history)
+            }.card()
+            Text("Duplicate groups match normalized source lines from the selected Git revision. Production and Tests show groups with matches in at least two files in that scope.")
                 .font(.caption).foregroundStyle(.secondary)
-            Text("Heuristic priority (0–100): 65% change frequency + 25% line churn + 10% detected unique duplicate blocks. A high score is NOT proof of a defect or technical debt.")
-                .font(.subheadline).foregroundStyle(.secondary)
-            Text("Ranking excludes documentation, Swift package manifests (including Package@swift-*), common generated/vendor folders and other non-source files. A file needs at least \(report.minimumFileCommits) historical commits to receive a score.")
-                .font(.caption).foregroundStyle(.secondary)
-            Text("\(report.excludedNonCodeFiles) non-code/excluded paths in selected revision · \(report.insufficientHistoryFiles) current source files with insufficient history · \(report.historicalOnlyPaths) historical-only source paths omitted from the scan. Complexity and legacy API signals are planned, not included in the score yet.")
-                .font(.caption).foregroundStyle(.secondary)
-            Text("Duplicate groups are identical normalized blocks of at least 10 non-comment, non-import source lines. Files and line ranges are shown below. These are textual candidates, not semantic clones; content is read from the selected Git revision (without checkout). Uncommitted working-tree changes are not scanned.")
-                .font(.caption).foregroundStyle(.secondary)
-            HStack {
-                Label("\(report.inspectedFiles) source files inspected (all scopes)", systemImage: "doc.text.magnifyingglass")
-                Spacer()
-                Text("\(groups.count) unique blocks · \(groups.reduce(0) { $0 + $1.locations.count }) occurrences")
-            }.font(.subheadline)
             if report.truncated {
-                Label("Safety limit reached; duplicate blocks may be incomplete.", systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                Label("Scan limits reached. Findings or duplicate blocks may be incomplete.", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
             }
             duplicateScanDiagnostics(report)
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Refactoring priority · \(candidates.count) files").font(.title3.bold())
-                if candidates.isEmpty {
-                    Text("No source files in this scope meet the minimum history threshold. Choose All code or analyze a repository with repeated file changes.")
-                        .font(.subheadline).foregroundStyle(.secondary)
-                }
-                ForEach(Array(candidates.prefix(100))) { item in
-                    HStack(alignment: .top, spacing: 14) {
-                        Text("\(item.score)").font(.title3.monospacedDigit().bold())
-                            .frame(width: 46).foregroundStyle(item.score >= 75 ? .orange : .primary)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Button(item.path) {
-                                model.selectedHotspot = metrics.hotspots.first { $0.path == item.path }
-                            }.buttonStyle(.link).font(.system(.body, design: .monospaced))
-                            Text("\(item.frequency) commits · \(item.churn) churn · \(item.duplicateOccurrences) unique duplicate blocks")
-                                .font(.caption).foregroundStyle(.secondary)
-                            if let email = item.leadingAuthor {
-                                Text("Top historical contributor: \(email) (\(item.leadingAuthorShare.formatted(.percent.precision(.fractionLength(0)))))")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                        Spacer()
-                    }.padding(.vertical, 6)
-                    Divider()
-                }
-            }.card()
             VStack(alignment: .leading, spacing: 10) {
                 Text("Unique duplicate blocks · \(groups.count)").font(.title3.bold())
                 if groups.isEmpty {
@@ -163,6 +174,42 @@ struct ContentView: View {
             }.card()
         }
     }
+    @ViewBuilder
+    private func qualityFindingRows(_ findings: [SourceQualityFinding],
+                                    owners: [String: FileOwnership], history: [String: Hotspot]) -> some View {
+        if findings.isEmpty {
+            Text("No findings match the selected filters.")
+                .font(.subheadline).foregroundStyle(.secondary)
+        }
+        LazyVStack(alignment: .leading, spacing: 12) {
+            ForEach(findings) { item in
+                VStack(alignment: .leading, spacing: 4) {
+                    Label("\(item.rule.rawValue) · \(item.importance.rawValue)",
+                          systemImage: item.importance == .high ? "exclamationmark.triangle" : "info.circle")
+                        .font(.subheadline.weight(.semibold))
+                    Button("\(item.path):\(item.startLine)–\(item.endLine)") {
+                        model.inspect(finding: item)
+                    }.buttonStyle(.link).font(.system(.body, design: .monospaced))
+                    if let type = item.rule.designEvidence {
+                        Text("\(type.rawValue) · \(model.reviewStatus(for: item).title)")
+                            .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    }
+                    Text(item.evidence).font(.callout).textSelection(.enabled)
+                    Text(item.recommendation).font(.callout).textSelection(.enabled)
+                    if let leader = owners[item.path]?.contributors.first {
+                        Text("Top historical contributor: \(leader.email) (\(leader.share.formatted(.percent.precision(.fractionLength(0)))))")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let hotspot = history[item.path] {
+                        Button("File history") { model.selectedHotspot = hotspot }
+                            .buttonStyle(.link).font(.caption)
+                    }
+                }
+                Divider()
+            }
+        }
+    }
+
     private func duplicateScanDiagnostics(_ report: CodeQualityReport) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Duplicate Scan Diagnostics").font(.title3.bold())
